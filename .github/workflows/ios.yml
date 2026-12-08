@@ -1,0 +1,110 @@
+name: iOS derle ve TestFlight'a yükle
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Oyun deposu (ör. vida-ustasi)"
+        required: true
+      surum:
+        description: "Sürüm adı (ör. 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Oyun kaynağını al
+        uses: actions/checkout@v5
+        with:
+          repository: yaylam/${{ inputs.repo }}
+          path: src
+
+      - name: Proje dosyalarını aç
+        working-directory: src
+        run: |
+          if ls proje.tgz.part* >/dev/null 2>&1; then
+            cat proje.tgz.part* | tar xzf - && rm proje.tgz.part*
+          fi
+          # Paket kökü bir alt klasördeyse oraya geç
+          if [ ! -f package.json ]; then
+            d=$(dirname "$(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' | head -1)")
+            echo "PROJ=src/$d" >> $GITHUB_ENV
+          else
+            echo "PROJ=src" >> $GITHUB_ENV
+          fi
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Bağımlılıklar ve web derlemesi
+        run: |
+          cd "$PROJ"
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build --if-present
+          npm ls @capacitor/ios >/dev/null 2>&1 || npm install @capacitor/ios@$(node -p "require('@capacitor/core/package.json').version")
+
+      - name: iOS projesi
+        run: |
+          cd "$PROJ"
+          [ -d ios ] || npx cap add ios
+          if [ ! -f ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png ] && [ -d assets -o -d resources ]; then
+            npx --yes @capacitor/assets generate --ios || true
+          fi
+          npx cap sync ios
+          if [ -f scripts/patch-native.mjs ]; then node scripts/patch-native.mjs; fi
+          if [ -f ci/patch_ios.py ]; then python3 ci/patch_ios.py; fi
+          echo "BUNDLE_ID=$(node -p "require('./capacitor.config.json').appId" 2>/dev/null || grep -oE "appId: *['\"][^'\"]+" capacitor.config.ts | sed -E "s/.*['\"]//")" >> $GITHUB_ENV
+
+      - name: API anahtarı
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          mkdir -p ~/private_keys
+          printf '%s' "$ASC_KEY_P8" > ~/private_keys/AuthKey_${ASC_KEY_ID}.p8
+
+      - name: Arşivle
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          cd "$PROJ"
+          BUILD_NO=$(date -u +%y%m%d%H%M)
+          xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath $RUNNER_TEMP/App.xcarchive \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath ~/private_keys/AuthKey_${ASC_KEY_ID}.p8 \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            MARKETING_VERSION="${{ inputs.surum }}" CURRENT_PROJECT_VERSION="$BUILD_NO" \
+            archive
+
+      - name: App Store Connect'e yükle
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          cat > $RUNNER_TEMP/export.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath $RUNNER_TEMP/App.xcarchive \
+            -exportOptionsPlist $RUNNER_TEMP/export.plist -exportPath $RUNNER_TEMP/out \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath ~/private_keys/AuthKey_${ASC_KEY_ID}.p8 \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          echo "Yüklendi: $BUNDLE_ID ${{ inputs.surum }}"
